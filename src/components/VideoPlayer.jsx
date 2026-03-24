@@ -8,7 +8,7 @@ import React, {
 import "./VideoPlayer.css";
 import RoiSelector from "./RoiSelector";
 
-const VideoPlayer = forwardRef(function VideoPlayer({ roi, onRoiChange }, ref) {
+const VideoPlayer = forwardRef(function VideoPlayer({ roi, onRoiChange, isSelectingRoi }, ref) {
   const videoRef = useRef(null);
   const fileInputRef = useRef(null);
 
@@ -17,6 +17,44 @@ const VideoPlayer = forwardRef(function VideoPlayer({ roi, onRoiChange }, ref) {
   const [current, setCurrent] = useState(0);
   const [volume, setVolume] = useState(1);
   const [isPlaying, setIsPlaying] = useState(false);
+
+  const toVideoNormalizedRoi = (overlayRoi) => {
+    const video = videoRef.current;
+    if (!video || !overlayRoi) return null;
+
+    const cw = video.clientWidth;
+    const ch = video.clientHeight;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!cw || !ch || !vw || !vh) return null;
+
+    // Match object-fit: contain geometry used by the video element.
+    const scale = Math.min(cw / vw, ch / vh);
+    const renderW = vw * scale;
+    const renderH = vh * scale;
+    const renderLeft = (cw - renderW) / 2;
+    const renderTop = (ch - renderH) / 2;
+
+    const roiLeft = overlayRoi.x * cw;
+    const roiTop = overlayRoi.y * ch;
+    const roiRight = roiLeft + overlayRoi.w * cw;
+    const roiBottom = roiTop + overlayRoi.h * ch;
+
+    // Clamp ROI to visible video rectangle (ignore black bars / controls overlap).
+    const ix1 = Math.max(renderLeft, roiLeft);
+    const iy1 = Math.max(renderTop, roiTop);
+    const ix2 = Math.min(renderLeft + renderW, roiRight);
+    const iy2 = Math.min(renderTop + renderH, roiBottom);
+
+    if (ix2 <= ix1 || iy2 <= iy1) return null;
+
+    const x = (ix1 - renderLeft) / renderW;
+    const y = (iy1 - renderTop) / renderH;
+    const w = (ix2 - ix1) / renderW;
+    const h = (iy2 - iy1) / renderH;
+
+    return { x, y, w, h };
+  };
 
   // ✅ open file dialog (used by Header)
   const openFileDialog = () => fileInputRef.current?.click();
@@ -182,7 +220,15 @@ const VideoPlayer = forwardRef(function VideoPlayer({ roi, onRoiChange }, ref) {
         />
 
         {/* ROI overlay only when a video is loaded */}
-        {videoSrc && <RoiSelector enabled={true} onChange={onRoiChange} />}
+        {videoSrc && (
+          <RoiSelector
+            enabled={Boolean(isSelectingRoi)}
+            onChange={(overlayRoi) => {
+              const mapped = toVideoNormalizedRoi(overlayRoi);
+              if (mapped) onRoiChange?.(mapped);
+            }}
+          />
+        )}
 
         {!videoSrc && (
           <div className="empty-state">

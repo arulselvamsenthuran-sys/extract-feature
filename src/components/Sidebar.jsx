@@ -3,15 +3,10 @@ import React, { useEffect, useRef, useState } from "react";
 import Tesseract from "tesseract.js";
 import "./Sidebar.css";
 
-export default function Sidebar({ videoPlayerRef, roi }) {
+export default function Sidebar({ videoPlayerRef, roi, isSelectingRoi, onRequestRoiSelect }) {
   const [activeTab, setActiveTab] = useState("Code");
-
-
-
-  // User chooses duration only (no gap)
-  const [windowSec, setWindowSec] = useState(60); // default 1 minute
-  const [running, setRunning] = useState(false);
-  const [status, setStatus] = useState("Idle");
+  const [isScanning, setIsScanning] = useState(false);
+  const [status, setStatus] = useState("Select ROI to begin");
   const [finalOutput, setFinalOutput] = useState("");
   const [copied, setCopied] = useState(false);
 
@@ -20,13 +15,18 @@ export default function Sidebar({ videoPlayerRef, roi }) {
   const minOcrCooldownMs = 1200; // minimum time between OCR runs (expensive)
 
   // Refs for loop state
-  const stopRef = useRef(false);
+  const stopRef = useRef(true);
   const checkTimerRef = useRef(null);
 
   const lastSigRef = useRef(null);            // last frame signature
   const lastOcrAtRef = useRef(0);             // last OCR timestamp (real time ms)
-  const latestFullCodeRef = useRef("");       // last accepted full code
-  const tEndRef = useRef(0);                  // end time (video timeline seconds)
+  const lastAcceptedTextRef = useRef("");     // last accepted OCR snapshot text
+  const lineMapRef = useRef(new Map());       // Map<lineNumber, { text, qualityScore, sourceFrame }>
+  const frameCounterRef = useRef(0);
+  const sessionModeRef = useRef(null);        // null | "numbered" | "unnumbered"
+  const hadAnyNumberedRef = useRef(false);
+  const unnumberedLinesRef = useRef([]);      // ordered accepted lines (top-to-bottom)
+  const lastUnnumberedBlockSigRef = useRef("");
 
   // ---------- helpers ----------
   const getVideoTime = () => {
@@ -36,17 +36,6 @@ export default function Sidebar({ videoPlayerRef, roi }) {
     }
     return 0;
   };
-
-  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-
-  // Very simple cleaning; later you will replace with your intelligent filter pipeline
-  const basicNormalize = (txt) =>
-    (txt || "")
-      .replace(/\r/g, "")
-      .split("\n")
-      .map((l) => l.trimEnd())
-      .join("\n")
-      .trim();
 
   // Similarity check to avoid overwriting good code with tiny OCR noise
   const similarityRatio = (a, b) => {
@@ -107,7 +96,7 @@ export default function Sidebar({ videoPlayerRef, roi }) {
   }
 
   // ---------- OCR step ----------
-  const runOcrOnce = async () => {
+  const runOcrOnce = async (videoTimeSec) => {
     if (!videoPlayerRef?.current || !roi) return;
 
     const canvas = videoPlayerRef.current.getVideoFrame(roi);
@@ -117,17 +106,11 @@ export default function Sidebar({ videoPlayerRef, roi }) {
     setStatus(`OCR running @ ${formatTime(getVideoTime())}...`);
     const { data } = await Tesseract.recognize(canvas, "eng");
     const raw = data?.text || "";
-    const normalized = basicNormalize(raw);
+    const normalizedFrameText = normalizeFrameText(raw);
+    if (!normalizedFrameText) return;
 
-    if (!normalized) return;
-
-    // If you later add transformers.js, it goes here:
-    // const refined = await refineWithTransformers(normalized);
-    // For now:
-    const refined = normalized;
-
-    const prev = latestFullCodeRef.current;
-    const sim = similarityRatio(prev, refined);
+    const prev = lastAcceptedTextRef.current;
+    const sim = similarityRatio(prev, normalizedFrameText);
 
     // If it's almost the same, ignore
     if (sim >= 0.97) {
@@ -135,19 +118,76 @@ export default function Sidebar({ videoPlayerRef, roi }) {
       return;
     }
 
-    // Accept as new "full code snapshot"
-    // Merge this snapshot into accumulated full code (keeps correct order)
-    latestFullCodeRef.current = mergeCodeOrdered(
-      latestFullCodeRef.current,
-      refined
+    const frameId = ++frameCounterRef.current;
+
+    // Parse numbered lines strictly; ignore everything else.
+    const numberedCandidates = parseFrameNumberedLines(raw);
+    const trusted = filterTrustedNumberedLines(numberedCandidates, lineMapRef.current);
+    const shouldUseNumbered = detectNumberedMode(numberedCandidates, trusted);
+
+    if (shouldUseNumbered) {
+      hadAnyNumberedRef.current = true;
+      sessionModeRef.current = "numbered";
+    } else if (!sessionModeRef.current) {
+      // After a couple frames with no reliable numbering, lock into fallback.
+      if (frameId >= 3) sessionModeRef.current = "unnumbered";
+    }
+
+    for (const entry of trusted) {
+      const incoming = {
+        text: entry.codeText,
+        qualityScore: scoreOcrCodeQuality(entry.codeText),
+        sourceFrame: frameId,
+      };
+      const existing = lineMapRef.current.get(entry.lineNumber);
+      lineMapRef.current.set(entry.lineNumber, mergeLineEntry(existing, incoming));
+    }
+
+    lastAcceptedTextRef.current = normalizedFrameText;
+    if (sessionModeRef.current === "numbered") {
+      setStatus(
+        trusted.length > 0
+          ? `Snapshot captured (${trusted.length} numbered lines)`
+          : "Snapshot ignored (no trusted numbered lines)"
+      );
+      return;
+    }
+
+    // --- fallback unnumbered mode ---
+    const incomingLines = extractUnnumberedLines(raw);
+    const blockSig = blockSignature(incomingLines);
+    const blockSim = blockSimilarityScore(lastUnnumberedBlockSigRef.current, blockSig);
+    if (blockSig && blockSim >= 0.92) {
+      setStatus("Snapshot ignored (same screen content)");
+      return;
+    }
+
+    const merged = mergeUnnumberedLines(unnumberedLinesRef.current, incomingLines);
+    unnumberedLinesRef.current = merged;
+    lastUnnumberedBlockSigRef.current = blockSig;
+    setStatus(
+      incomingLines.length > 0
+        ? `Snapshot captured (${incomingLines.length} lines)`
+        : "Snapshot ignored (no readable lines)"
     );
-    setStatus("Merged snapshot into full code");
 
   };
 
-  // ---------- main scan loop ----------
-  const startWindowScan = async () => {
-    if (running) return;
+  const resetSession = () => {
+    stopRef.current = false;
+    setFinalOutput("");
+    lastAcceptedTextRef.current = "";
+    lineMapRef.current = new Map();
+    frameCounterRef.current = 0;
+    sessionModeRef.current = null;
+    hadAnyNumberedRef.current = false;
+    unnumberedLinesRef.current = [];
+    lastUnnumberedBlockSigRef.current = "";
+    lastSigRef.current = null;
+    lastOcrAtRef.current = 0;
+  };
+
+  const startExtraction = () => {
     if (!roi) {
       setStatus("Select ROI first");
       return;
@@ -156,36 +196,16 @@ export default function Sidebar({ videoPlayerRef, roi }) {
       setStatus("Video player not ready");
       return;
     }
+    if (isScanning) return;
 
-    // reset
-    stopRef.current = false;
-    setRunning(true);
-    setFinalOutput("");
-    latestFullCodeRef.current = "";
-    lastSigRef.current = null;
-    lastOcrAtRef.current = 0;
+    resetSession();
+    setIsScanning(true);
+    setStatus(`Scanning... @ ${formatTime(getVideoTime())}`);
 
-    const tStart = getVideoTime();
-    tEndRef.current = tStart + Number(windowSec);
-
-    setStatus(`Scanning ${windowSec}s from ${formatTime(tStart)} to ${formatTime(tEndRef.current)}...`);
-
-    // change-check loop
     const tick = async () => {
       if (stopRef.current) return;
 
       const tNow = getVideoTime();
-      if (tNow >= tEndRef.current) {
-        // finish
-        setRunning(false);
-        stopRef.current = true;
-        const out = latestFullCodeRef.current;
-        setFinalOutput(out || "No code detected in this window.");
-        setStatus("Window scan complete");
-        return;
-      }
-
-      // capture ROI frame and compute signature (cheap)
       const canvas = videoPlayerRef.current.getVideoFrame(roi);
       if (canvas) {
         const sigNow = computeSignature(canvas, 32, 32);
@@ -198,39 +218,78 @@ export default function Sidebar({ videoPlayerRef, roi }) {
         if (changed && cooldownOk) {
           lastOcrAtRef.current = nowMs;
           try {
-            await runOcrOnce();
+            await runOcrOnce(tNow);
           } catch (e) {
             console.error(e);
             setStatus("OCR error (check console)");
           }
+        } else if (!changed) {
+          setStatus(`No change @ ${formatTime(tNow)} (skipping)`);
         } else {
-          // optional status
-          if (!changed) setStatus(`No change @ ${formatTime(tNow)} (skipping)`);
-          else setStatus(`Changed but cooldown @ ${formatTime(tNow)} (waiting)`);
+          setStatus(`Changed but cooldown @ ${formatTime(tNow)} (waiting)`);
         }
       }
 
-      // schedule next tick
       checkTimerRef.current = setTimeout(tick, minCheckMs);
     };
 
     tick();
   };
 
-  const stopScan = () => {
+  const stopExtraction = () => {
+    if (!isScanning) return;
     stopRef.current = true;
-    setRunning(false);
-    setStatus("Stopped");
+    setIsScanning(false);
+    setStatus("Scan stopped - finalizing");
     if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
     checkTimerRef.current = null;
 
-    // Show whatever latest code we have so far
-    const out = latestFullCodeRef.current;
-    setFinalOutput(out || "Stopped (no code captured yet).");
+    const numberedOut = finalizeOrderedCode(lineMapRef.current);
+    const unnumberedOut = unnumberedLinesRef.current.join("\n").trim();
+
+    const out =
+      (sessionModeRef.current === "numbered" && numberedOut) ||
+      (numberedOut && hadAnyNumberedRef.current) ||
+      unnumberedOut;
+
+    setFinalOutput(out || "No code extracted");
+    setStatus(out ? "Scan stopped" : "No code extracted");
+  };
+
+  const toggleScan = () => {
+    if (!roi) {
+      setStatus("Select ROI to begin");
+      return;
+    }
+    if (isScanning) stopExtraction();
+    else startExtraction();
+  };
+
+  const onClickRoiSelect = () => {
+    if (isScanning) {
+      setStatus("Stop scan before reselecting ROI");
+      return;
+    }
+    onRequestRoiSelect?.();
+    setStatus("ROI selection active");
   };
 
   useEffect(() => {
-    return () => stopScan();
+    if (isScanning) return;
+    if (isSelectingRoi) {
+      setStatus("ROI selection active");
+      return;
+    }
+    if (roi) setStatus("ROI selected");
+    else setStatus("Select ROI to begin");
+  }, [roi, isSelectingRoi, isScanning]);
+
+  useEffect(() => {
+    return () => {
+      stopRef.current = true;
+      if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
+      checkTimerRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -256,31 +315,25 @@ export default function Sidebar({ videoPlayerRef, roi }) {
             <div className="card-title">✨ OCR & Code Extraction</div>
 
             <div className="card-desc">
-              Select ROI on video → choose duration → Start.
+              Select ROI first, then start/stop scan from here.
               <br />
-              App checks frames fast, OCR only when changed. Final full code shown at end.
+              Video playback controls are independent from OCR scan.
             </div>
 
             <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-              <label style={{ color: "#9ca3af", fontSize: 12 }}>Duration</label>
-              <select
-                value={windowSec}
-                onChange={(e) => setWindowSec(Number(e.target.value))}
-                disabled={running}
-                style={{ padding: "6px 8px", borderRadius: 6 }}
+              <button
+                className="extract-btn"
+                onClick={onClickRoiSelect}
               >
-                <option value={10}>10 sec</option>
-                <option value={30}>30 sec</option>
-                <option value={60}>1 min</option>
-                <option value={120}>2 min</option>
-              </select>
-
-              <button className="extract-btn" onClick={startWindowScan} disabled={!roi || running}>
-                ▶ Start Window Scan
+                ROI Select
               </button>
 
-              <button className="extract-btn" onClick={stopScan} disabled={!running}>
-                ⏹ Stop
+              <button
+                className={`extract-btn ${isScanning ? "stop-mode" : ""}`}
+                onClick={toggleScan}
+                disabled={!roi}
+              >
+                {isScanning ? "Stop" : "Start Window Scan"}
               </button>
 
               <button
@@ -295,12 +348,11 @@ export default function Sidebar({ videoPlayerRef, roi }) {
               >
                 📋 {copied ? "Copied!" : "Copy"}
               </button>
-
             </div>
 
             {!roi && (
               <div style={{ marginTop: 10, color: "#fbbf24", fontSize: 12 }}>
-                Select ROI on the video first (drag rectangle over code area).
+                Select ROI on the video first.
               </div>
             )}
 
@@ -328,78 +380,294 @@ function normalizeLine(line) {
   return (line || "").replace(/\s+/g, " ").trim();
 }
 
-// Ordered merge so insert-above keeps correct order
-function mergeCodeOrdered(oldCode, newCode) {
-  const oldLinesRaw = (oldCode || "").split("\n").filter(l => l.trim() !== "");
-  const newLinesRaw = (newCode || "").split("\n").filter(l => l.trim() !== "");
-
-  if (oldLinesRaw.length === 0) return newLinesRaw.join("\n");
-  if (newLinesRaw.length === 0) return oldLinesRaw.join("\n");
-
-  const oldNorm = oldLinesRaw.map(normalizeLine);
-  const newNorm = newLinesRaw.map(normalizeLine);
-
-  const n = oldNorm.length;
-  const m = newNorm.length;
-
-  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
-  for (let i = 1; i <= n; i++) {
-    for (let j = 1; j <= m; j++) {
-      if (oldNorm[i - 1] === newNorm[j - 1]) dp[i][j] = dp[i - 1][j - 1] + 1;
-      else dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
-    }
-  }
-
-  const pairs = [];
-  let i = n, j = m;
-  while (i > 0 && j > 0) {
-    if (oldNorm[i - 1] === newNorm[j - 1]) {
-      pairs.push([i - 1, j - 1]);
-      i--; j--;
-    } else if (dp[i - 1][j] >= dp[i][j - 1]) i--;
-    else j--;
-  }
-  pairs.reverse();
-
-  const usedOld = new Array(n).fill(false);
-  for (const [oi] of pairs) usedOld[oi] = true;
-
-  const merged = [];
-  let oldCursor = 0;
-
-  for (let newIdx = 0; newIdx < m; newIdx++) {
-    const pair = pairs.find(p => p[1] === newIdx);
-    if (pair) {
-      const anchorOldIdx = pair[0];
-
-      while (oldCursor < anchorOldIdx) {
-        if (!usedOld[oldCursor]) merged.push(oldLinesRaw[oldCursor]);
-        oldCursor++;
-      }
-
-      merged.push(newLinesRaw[newIdx]);
-      oldCursor = anchorOldIdx + 1;
-    } else {
-      merged.push(newLinesRaw[newIdx]);
-    }
-  }
-
-  while (oldCursor < n) {
-    if (!usedOld[oldCursor]) merged.push(oldLinesRaw[oldCursor]);
-    oldCursor++;
-  }
-
-  // dedup by normalized line
-  const seen = new Set();
-  const out = [];
-  for (const line of merged) {
-    const key = normalizeLine(line);
-    if (!key) continue;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(line);
-  }
-
-  return out.join("\n");
+function normalizeFrameText(text) {
+  return (text || "")
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n");
 }
 
+function parseFrameNumberedLines(rawText) {
+  const lines = (rawText || "").replace(/\r/g, "").split("\n");
+  const out = [];
+  for (const line of lines) {
+    const parsed = splitLineNumberAndCode(line);
+    if (!parsed) continue;
+    out.push(parsed);
+  }
+  return out;
+}
+
+function detectNumberedMode(numberedCandidates, trusted) {
+  // Keep current numbered logic; only decide whether to use it.
+  // Strong signal: trusted sequential block exists (trusted already encodes this).
+  if (Array.isArray(trusted) && trusted.length >= 2) return true;
+
+  // Medium signal: a frame has multiple plausible line numbers even if not trusted yet.
+  const nums = (Array.isArray(numberedCandidates) ? numberedCandidates : [])
+    .map((x) => x?.lineNumber)
+    .filter((n) => Number.isInteger(n));
+  const unique = new Set(nums);
+  return unique.size >= 4;
+}
+
+function splitLineNumberAndCode(rawLine) {
+  const input = (rawLine || "").trim();
+  if (!input) return null;
+
+  // Expect line number near left edge.
+  const m = input.match(/^([~`'".,:;|!\[\](){}<>+\-_/\\A-Za-z0-9]{1,6})\s+(.*)$/);
+  if (!m) return null;
+
+  const rawPrefix = m[1];
+  const codeText = cleanCodeText(m[2]);
+  if (!codeText) return null;
+
+  const lineNumber = parseLineNumber(rawPrefix);
+  if (!lineNumber) return null;
+
+  return { lineNumber, codeText, rawPrefix, rawLine: input };
+}
+
+function parseLineNumber(rawPrefix) {
+  const normalized = normalizeLineNumberText(rawPrefix);
+  if (!normalized) return null;
+  if (!/^\d{1,4}$/.test(normalized)) return null;
+
+  const num = Number(normalized);
+  if (!Number.isInteger(num) || num <= 0 || num > 5000) return null;
+  return num;
+}
+
+function normalizeLineNumberText(rawPrefix) {
+  const src = (rawPrefix || "").trim();
+  if (!src) return "";
+
+  let mapped = "";
+  for (const ch of src) {
+    if (/\d/.test(ch)) {
+      mapped += ch;
+      continue;
+    }
+    // OCR confusions in line-number column
+    if (/[Oo]/.test(ch)) mapped += "0";
+    else if (/[Il|]/.test(ch)) mapped += "1";
+    else if (/[Ss]/.test(ch)) mapped += "5";
+    else if (/[Bb]/.test(ch)) mapped += "8";
+    else if (/[Zz]/.test(ch)) mapped += "2";
+  }
+
+  return mapped.replace(/^0+(\d)/, "$1");
+}
+
+function detectSequentialNumberBlock(numberedLines) {
+  if (!Array.isArray(numberedLines) || numberedLines.length === 0) return new Set();
+  const nums = [...new Set(numberedLines.map((x) => x.lineNumber))].sort((a, b) => a - b);
+  const trusted = new Set();
+
+  let run = [nums[0]];
+  for (let i = 1; i < nums.length; i++) {
+    if (nums[i] === nums[i - 1] + 1) run.push(nums[i]);
+    else {
+      if (run.length >= 2) run.forEach((n) => trusted.add(n));
+      run = [nums[i]];
+    }
+  }
+  if (run.length >= 2) run.forEach((n) => trusted.add(n));
+  return trusted;
+}
+
+function isValidLineNumber(num, contextNumbers = []) {
+  if (!Number.isInteger(num) || num <= 0 || num > 5000) return false;
+  if (contextNumbers.length === 0) return true;
+
+  // Trust strongly if close to nearby numbers in same frame.
+  for (const n of contextNumbers) {
+    if (n === num) return true;
+    if (Math.abs(n - num) === 1) return true;
+  }
+  return contextNumbers.length <= 2;
+}
+
+function filterTrustedNumberedLines(numberedLines, existingLineMap = new Map()) {
+  const seqTrusted = detectSequentialNumberBlock(numberedLines);
+  const trustedByContext = new Set();
+
+  if (seqTrusted.size === 0) {
+    for (const line of numberedLines) {
+      if (!line?.lineNumber) continue;
+      if (existingLineMap.has(line.lineNumber - 1) || existingLineMap.has(line.lineNumber + 1)) {
+        trustedByContext.add(line.lineNumber);
+      }
+    }
+  }
+
+  return numberedLines.filter((x) => {
+    if (!x || !x.codeText) return false;
+    if (seqTrusted.size > 0 && seqTrusted.has(x.lineNumber)) return true;
+    if (trustedByContext.has(x.lineNumber)) return true;
+    return false;
+  });
+}
+
+function cleanCodeText(text) {
+  const t = (text || "").replace(/[ \t]+/g, " ").trim();
+  if (!t) return "";
+  if (/^[|:.,;`'"]+$/.test(t)) return "";
+  return t;
+}
+
+function scoreOcrCodeQuality(text) {
+  const t = (text || "").trim();
+  if (!t) return -999;
+
+  let score = 0;
+  score += Math.min(80, t.length); // longer meaningful line is generally better
+  if (/[A-Za-z]/.test(t)) score += 20;
+  if (/[{}()[\];.=<>+\-/*]/.test(t)) score += 15;
+  if (/\b(class|public|private|static|void|if|for|while|return|new)\b/.test(t)) score += 25;
+
+  const noiseHits = (t.match(/[^A-Za-z0-9_{}()[\];,.=<>+\-/*"'`:\s]/g) || []).length;
+  score -= noiseHits * 6;
+  if (/\s{3,}/.test(t)) score -= 8;
+  return score;
+}
+
+function mergeLineEntry(existing, incoming) {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+
+  const oldNorm = normalizeLine(existing.text);
+  const newNorm = normalizeLine(incoming.text);
+  if (oldNorm === newNorm) {
+    if (incoming.qualityScore > existing.qualityScore) return incoming;
+    return existing;
+  }
+
+  if (incoming.qualityScore > existing.qualityScore + 6) return incoming;
+  if (existing.qualityScore > incoming.qualityScore + 6) return existing;
+
+  // Tie-breaker: prefer text with more alpha-numeric content and less punctuation noise.
+  const oldAlphaNum = (existing.text.match(/[A-Za-z0-9]/g) || []).length;
+  const newAlphaNum = (incoming.text.match(/[A-Za-z0-9]/g) || []).length;
+  return newAlphaNum >= oldAlphaNum ? incoming : existing;
+}
+
+function finalizeOrderedCode(lineMap) {
+  if (!(lineMap instanceof Map) || lineMap.size === 0) return "";
+
+  const ordered = [...lineMap.entries()]
+    .filter(([num, entry]) => Number.isInteger(num) && num > 0 && entry?.text)
+    .sort((a, b) => a[0] - b[0]);
+
+  const out = [];
+  for (const [, entry] of ordered) {
+    const clean = cleanCodeText(entry.text);
+    if (!clean) continue;
+    out.push(clean);
+  }
+
+  return out.join("\n").trim();
+}
+
+// ------------------ UNNUMBERED FALLBACK ------------------
+function extractUnnumberedLines(rawText) {
+  return (rawText || "")
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map(cleanOcrLine)
+    .filter((l) => l && !isUnnumberedNoiseLine(l));
+}
+
+function cleanOcrLine(line) {
+  return (line || "")
+    .replace(/[ \t]+/g, " ")
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .trim();
+}
+
+function isUnnumberedNoiseLine(line) {
+  const t = (line || "").trim();
+  if (!t) return true;
+  if (/^[|:.,;`'"]+$/.test(t)) return true;
+  // Single token that is just a number is almost always editor line number column leakage
+  if (/^\d{1,4}$/.test(t)) return true;
+  return false;
+}
+
+function normalizeOcrLine(text) {
+  return (text || "")
+    .toLowerCase()
+    .replace(/[ \t]+/g, " ")
+    .replace(/[^\w{}()[\];,.=<>+\-/*"'`:\s]/g, "")
+    .trim();
+}
+
+function isNearDuplicate(a, b) {
+  const na = normalizeOcrLine(a);
+  const nb = normalizeOcrLine(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const minLen = Math.min(na.length, nb.length);
+  const maxLen = Math.max(na.length, nb.length);
+  let same = 0;
+  for (let i = 0; i < minLen; i++) if (na[i] === nb[i]) same++;
+  const ratio = same / maxLen;
+  return ratio >= 0.92;
+}
+
+function blockSignature(lines) {
+  const norm = (Array.isArray(lines) ? lines : [])
+    .slice(0, 80)
+    .map(normalizeOcrLine)
+    .filter(Boolean)
+    .join("\n");
+  return norm;
+}
+
+function blockSimilarityScore(sigA, sigB) {
+  const a = (sigA || "").trim();
+  const b = (sigB || "").trim();
+  if (!a && !b) return 1;
+  if (!a || !b) return 0;
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  let same = 0;
+  for (let i = 0; i < minLen; i++) if (a[i] === b[i]) same++;
+  return same / maxLen;
+}
+
+function mergeUnnumberedLines(existingLines, incomingLines) {
+  const existing = Array.isArray(existingLines) ? [...existingLines] : [];
+  const incoming = Array.isArray(incomingLines) ? incomingLines : [];
+  if (incoming.length === 0) return existing;
+  if (existing.length === 0) return [...incoming];
+
+  // Skip if incoming block is mostly already present at tail.
+  const tail = existing.slice(Math.max(0, existing.length - 40));
+  const tailSig = blockSignature(tail);
+  const incSig = blockSignature(incoming);
+  if (blockSimilarityScore(tailSig, incSig) >= 0.92) return existing;
+
+  for (const line of incoming) {
+    if (!line) continue;
+    const last = existing.length ? existing[existing.length - 1] : "";
+    if (isNearDuplicate(last, line)) continue;
+
+    // Skip if this line appears anywhere already (exact or near).
+    let dup = false;
+    for (let i = Math.max(0, existing.length - 200); i < existing.length; i++) {
+      if (isNearDuplicate(existing[i], line)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) existing.push(line);
+  }
+  return existing;
+}
